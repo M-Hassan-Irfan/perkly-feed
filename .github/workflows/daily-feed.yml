@@ -1,0 +1,55 @@
+name: Daily deals feed
+
+on:
+  schedule:
+    - cron: "0 0 * * *" # 05:00 Pakistan time
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pipeline/requirements.txt
+
+      - run: pip install -r pipeline/requirements.txt
+
+      - name: Test the parser
+        working-directory: pipeline
+        run: python -m unittest -v test_build_feed
+
+      - name: Build the feed
+        run: python pipeline/build_feed.py --out site/deals.json
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PREVIOUS_FEED_URL: https://m-hassan-irfan.github.io/perkly-feed/deals.json
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}deals.json
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
