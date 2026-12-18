@@ -4,6 +4,10 @@ on:
   schedule:
     - cron: "0 0 * * *" # 05:00 Pakistan time
   workflow_dispatch:
+    inputs:
+      max_restaurants:
+        description: "Restaurant pages to read this run (use 2000 for a full refresh)"
+        default: "450"
 
 permissions:
   contents: read
@@ -17,6 +21,7 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
 
@@ -28,15 +33,16 @@ jobs:
 
       - run: pip install -r pipeline/requirements.txt
 
-      - name: Test the parser
+      - name: Test the parsers
         working-directory: pipeline
         run: python -m unittest -v test_build_feed
 
       - name: Build the feed
-        run: python pipeline/build_feed.py --out site/deals.json
+        run: python pipeline/build_feed.py --out-dir site --max-restaurants "${MAX_RESTAURANTS}"
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          PREVIOUS_FEED_URL: https://m-hassan-irfan.github.io/perkly-feed/deals.json
+          PREVIOUS_FEED_BASE: https://m-hassan-irfan.github.io/perkly-feed
+          MAX_RESTAURANTS: ${{ inputs.max_restaurants || '450' }}
 
       - uses: actions/configure-pages@v5
 
