@@ -1,4 +1,5 @@
-"""Builds Perkly's daily deals feed from konsacard.pk (used with the owner's written permission).
+"""Builds Perkly's daily deals feed from konsacard.pk (used with the owner's written permission) and
+Bank of Khyber's public discounts table.
 
 Each run:
 1. Fetches every bank page: offer tables (restaurant -> cities, best card) and the bank's card table (catalogue).
@@ -38,8 +39,14 @@ CLAUDE_MAX_TOKENS = 64_000
 MAX_PAGE_CHARS = 400_000
 MAX_HEADLINE_CHARS = 28
 
-# konsacard bank slug -> Perkly Bank token. Standard Chartered and BankIslami are read by the app directly.
+# konsacard bank slug -> Perkly Bank token. Standard Chartered and BankIslami are also read by the app from the
+# banks' own sites (which add non-dining offers); the app drops the bank-site copy where this feed has the restaurant.
 BANK_SLUGS: dict[str, str] = {
+    "standard-chartered-bank": "scb",
+    "bankislami": "bankislami",
+    "easypaisa": "easypaisa",
+    "mobilink-microfinance-bank-limited": "mmbl",
+    "jubilee-life-insurance": "jubilee",
     "habib-bank-limited": "hbl",
     "hbl-islamic-bank-limited": "hblislamic",
     "meezan-bank": "meezan",
@@ -361,6 +368,70 @@ def _entry(bank, source_url, card_ids, merchant, headline, percent, category, ci
     }
 
 
+# ---------- Bank of Khyber: its own public discounts table (robots.txt allows it) ----------
+
+BOK_URL = "https://www.bok.com.pk/mastercard-debitcard-discounts"
+BOK_BANK = "bok"
+# Table column -> (card id, card name, tier). Only these two columns carry discounts.
+BOK_COLUMNS = [
+    ("bok/mastercard-platinum-debit", "BOK Mastercard Platinum Debit Card", "platinum"),
+    ("bok/mastercard-gold-debit", "BOK Mastercard Gold Debit Card", "gold"),
+]
+APP_CITIES = ["Karachi", "Lahore", "Islamabad", "Rawalpindi", "Faisalabad", "Multan", "Peshawar", "Hyderabad", "Quetta",
+              "Sialkot"]
+EVERYWHERE_WORDS = ("nationwide", "all branches", "online")
+RETAIL_WORDS = ("in stores", "online")
+
+
+def parse_bok_page(html: str) -> tuple[list[dict], list[CardInfo]]:
+    """Each brand row becomes one deal per card column that has a discount; returns (entries, cards)."""
+    soup = BeautifulSoup(html, "html.parser")
+    entries: list[dict] = []
+    per_card: dict[str, list[tuple[int, str | None]]] = {card_id: [] for card_id, _, _ in BOK_COLUMNS}
+    for table in soup.find_all("table"):
+        for tr in table.find_all("tr"):
+            cells = [td.get_text(" ", strip=True) for td in tr.find_all("td")]
+            if len(cells) < 7 or parse_percent(cells[2]) is None:
+                continue
+            brand, platinum, gold, limit, days, valid = cells[1:7]
+            merchant, _, where = brand.partition("(")
+            merchant, where = merchant.strip(), where.rstrip(")").strip()
+            lower = where.lower()
+            if not where or any(w in lower for w in EVERYWHERE_WORDS):
+                cities = []
+            else:  # unknown towns are kept so the app can hide the deal instead of showing it everywhere
+                cities = [c for c in APP_CITIES if c.lower() in lower] or [where]
+            category = "retail" if any(w in lower for w in RETAIL_WORDS) else category_for(merchant)
+            until = _bok_date(valid)
+            for (card_id, _, tier), offer in zip(BOK_COLUMNS, (platinum, gold)):
+                percent = parse_percent(offer)
+                if percent is None:
+                    continue
+                cap_match = re.search(r"cap:?\s*(rs\.?\s*[\d,]+)", offer, re.IGNORECASE)
+                cap = cap_match.group(1).replace("Rs.", "Rs. ").replace("  ", " ") if cap_match else None
+                per_card[card_id].append((percent, cap))
+                entry = _entry(BOK_BANK, BOK_URL, [card_id], merchant, f"{percent}% off", percent, category, set(cities),
+                               parse_days(days), cap, " · ".join(p for p in [limit, where] if p) or None,
+                               kinds=["debit"], networks=["mastercard"], tiers=[tier])
+                entry["deal"]["valid_until"] = until
+                entries.append(entry)
+    cards = [
+        CardInfo(id=card_id, bank=BOK_BANK, name=name, kind="debit", network="mastercard", tier=tier,
+                 restaurants=len(per_card[card_id]) or None,
+                 best_discount=max((p for p, _ in per_card[card_id]), default=None),
+                 highest_cap=max((c for _, c in per_card[card_id] if c), key=lambda c: parse_int(c) or 0, default=None),
+                 annual_fee=None, eligibility=None, url=BOK_URL)
+        for card_id, name, tier in BOK_COLUMNS if per_card[card_id]
+    ]
+    return entries, rank_cards(cards)
+
+
+def _bok_date(text: str) -> str | None:
+    try:
+        return dt.datetime.strptime(text.strip(), "%B %d, %Y").date().isoformat()
+    except ValueError:
+        return None
+
 # ---------- Claude fallback for bank pages ----------
 
 EXTRACTION_SCHEMA = {
@@ -499,6 +570,21 @@ def build(out_dir: Path, previous_base: str | None, only: set[str] | None, allow
             kept_cards += [c for c in previous_cards.values() if c["bank"] == bank]
         report.append(f"{slug:32} {len(rows):4} restaurants, {len(cards):2} cards via {method}")
 
+    extra_entries: list[dict] = []
+    if not only or BOK_BANK in only:
+        try:
+            bok_entries, bok_cards = parse_bok_page(http.get(BOK_URL))
+        except Exception as error:  # keep yesterday's Bank of Khyber data
+            bok_entries, bok_cards = [], []
+            report.append(f"bank of khyber failed ({error})")
+        if bok_entries:
+            extra_entries += bok_entries
+            catalogue.update({card.id: card for card in bok_cards})
+        else:
+            extra_entries += previous_by_bank.get(BOK_BANK, [])
+            kept_cards += [c for c in previous_cards.values() if c["bank"] == BOK_BANK]
+        report.append(f"{'bank-of-khyber (bok.com.pk)':32} {len(bok_entries):4} card offers, {len(bok_cards):2} cards")
+
     names = {row.slug: row.merchant for rows in bank_rows.values() for row in rows}
     stale = [s for s in names if s not in restaurants or due_today(s, today)]
     stale.sort(key=lambda s: s in restaurants)  # never-seen restaurants first
@@ -533,13 +619,14 @@ def build(out_dir: Path, previous_base: str | None, only: set[str] | None, allow
                 entries.append(row_to_entry(bank, f"{BASE_URL}/banks/{slug}/", row))
                 fallback += 1
     report.append(f"bank x restaurant pairs: {exact} exact per-card, {fallback} best-card fallback")
+    entries += extra_entries
 
     out_dir.mkdir(parents=True, exist_ok=True)
     generated_at = dt.datetime.now(dt.timezone.utc).isoformat()
     feed = {
         "version": FEED_VERSION,
         "generated_at": generated_at,
-        "source": "konsacard.pk",
+        "source": "konsacard.pk, bok.com.pk",
         "cards": [asdict(card) for card in catalogue.values()] + kept_cards,
         "deals": entries,
     }

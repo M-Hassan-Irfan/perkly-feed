@@ -2,7 +2,8 @@ import unittest
 from dataclasses import asdict
 
 from build_feed import (
-    offers_to_entries, parse_bank_page, parse_card_table, parse_days, parse_restaurant_page, row_to_entry, tier_for,
+    offers_to_entries, parse_bank_page, parse_bok_page, parse_card_table, parse_days, parse_restaurant_page, row_to_entry,
+    tier_for,
 )
 
 CARD_TABLE = """
@@ -176,6 +177,45 @@ class ParseDaysTest(unittest.TestCase):
         self.assertEqual(parse_days("Mon - Thu"), ["mon", "tue", "wed", "thu"])
         self.assertEqual(parse_days("Fri, Sat"), ["fri", "sat"])
         self.assertEqual(parse_days("Weekends"), ["sat", "sun"])
+
+BOK_PAGE = """
+<table><tbody>
+  <tr><th></th><th>Brand</th><th colspan="2">Discount %</th><th>Max</th><th>Days</th><th>Valid Till</th></tr>
+  <tr><td></td><td>Platinum</td><td>Gold</td></tr>
+  <tr><td></td><td>Example Grill (Nationwide)</td><td>50% (Cap: Rs. 3,000)</td><td>20% (Cap: Rs. 1,000)</td>
+      <td>4/Month</td><td>Monday &amp; Tuesday</td><td>December 31, 2026</td></tr>
+  <tr><td></td><td>Example Fashion (In Stores &amp; Online)</td><td>50% (Cap: Rs. 2,000)</td><td>-</td>
+      <td>2/Month</td><td>Thursday</td><td>Limited Time Offer</td></tr>
+  <tr><td></td><td>Example Bakery (Peshawar, Mardan &amp; Islamabad)</td><td>40% (Cap: Rs. 1,500)</td><td>-</td>
+      <td>2/Month</td><td>Everyday</td><td>December 31, 2026</td></tr>
+  <tr><td></td><td>Example Juice</td><td>30% (Cap: Rs. 500)</td><td>-</td><td>2/Month</td><td>Everyday</td>
+      <td>December 31, 2026</td></tr>
+</tbody></table>
+"""
+
+
+class BankOfKhyberTest(unittest.TestCase):
+    def test_rows_become_one_deal_per_card_column(self):
+        entries, cards = parse_bok_page(BOK_PAGE)
+        self.assertEqual(len(entries), 5)
+        grill = [e for e in entries if e["deal"]["merchant"] == "Example Grill"]
+        self.assertEqual(sorted(e["card_ids"][0] for e in grill), ["bok/mastercard-gold-debit", "bok/mastercard-platinum-debit"])
+        platinum = next(e["deal"] for e in grill if e["card_ids"] == ["bok/mastercard-platinum-debit"])
+        self.assertEqual((platinum["discount_percent"], platinum["cap"], platinum["days"]), (50, "Rs. 3,000", ["mon", "tue"]))
+        self.assertEqual((platinum["cities"], platinum["valid_until"], platinum["card_tiers"]), ([], "2026-12-31", ["platinum"]))
+
+    def test_cities_category_and_dates(self):
+        deals = {e["deal"]["merchant"]: e["deal"] for e in parse_bok_page(BOK_PAGE)[0]}
+        self.assertEqual(deals["Example Fashion"]["category"], "retail")
+        self.assertIsNone(deals["Example Fashion"]["valid_until"])
+        self.assertEqual(deals["Example Bakery"]["cities"], ["Islamabad", "Peshawar"])
+        self.assertEqual(deals["Example Juice"]["cities"], [])
+
+    def test_cards_are_ranked_with_stats(self):
+        cards = parse_bok_page(BOK_PAGE)[1]
+        self.assertEqual([(c.id, c.rank, c.rank_of, c.restaurants) for c in cards],
+                         [("bok/mastercard-platinum-debit", 1, 2, 4), ("bok/mastercard-gold-debit", 2, 2, 1)])
+        self.assertEqual(cards[0].highest_cap, "Rs. 3,000")
 
 
 if __name__ == "__main__":
